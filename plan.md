@@ -66,14 +66,86 @@ Top-level structure (hybrid: type-first, domain subfolders):
 
 ## Stage 4: Deduplication — IN PROGRESS
 
-### Methodology (decided)
-- Sequence: Checksum exact match → Metadata match → Perceptual hash → AI similarity (optional, scoped to clusters only)
-- **Hard rule: nothing auto-deletes, ever.** Everything flagged goes to quarantine first.
-- Quarantine hold: 30 days (exact matches), 60 days (everything else) before permanent deletion
-- Tools: Gemini 2 (MacPaw, $4.95/mo, confirmed local-only processing) for photo review pass; rmlint/fdupes (free) for general file dedup; manual review mode only, NEVER "Smart Clean" auto-apply
-- Compute runs from Mac mini (M4), not NAS (NAS CPU too weak — Realtek RTD1296)
-- Estimated runtime: 8-12 hrs for checksum+metadata+perceptual hash pass on ~80-100k photos. AI similarity (if used) is a separate scoped pass, not full-library pairwise (avoids multi-day runtime).
-- Checkpoint/resume: results logged to SQLite as processed, skip-if-already-processed on resume (not yet built — TODO)
+### Matching techniques — what each catches, when to use it
+
+| Technique | Catches | Misses | Role in pipeline |
+|---|---|---|---|
+| File size (pre-filter only) | Nothing on its own | N/A | Cheap filter before checksum, not a decision method |
+| Checksum (SHA-256) | Byte-identical files | Anything re-encoded/resized/recompressed | Pass 1 — zero false positives, safest tier |
+| Metadata (EXIF: timestamp, GPS, camera model) | Same origin, re-saved/re-exported | Screenshots, WhatsApp (strips EXIF) | Pass 2 — catches re-exports checksum misses |
+| Perceptual hash (pHash/dHash) | Resized/recompressed/minor-edit copies (WhatsApp, etc.) | True edits may register as "different enough" | Pass 3 — main tool for WhatsApp/recompression problem |
+| AI similarity (embedding-based) | Burst-mode clusters, reframed same-subject shots | Slow at scale; needs tuned threshold | Pass 4 — OPTIONAL, scoped only to pre-clustered candidates, never full-library pairwise |
+
+Run as a sequence, cheapest/most-certain first — each pass only operates on what the previous pass didn't already resolve.
+
+### Decision rules — delete / archive / retain
+
+**Delete (after quarantine hold, never immediately):**
+- Exact checksum match, redundant copy, no information lost by removing one
+- Pure cache/junk (`.thumbnails`, `.gs`, app-generated cache folders) — not real duplicates, just artifacts that shouldn't be in the archive at all
+
+**Archive (move to `06_Archive/Superseded-Versions/`, not deleted):**
+- Burst-mode near-duplicates where one is clearly "the keeper" — archive the rest, don't delete (subjective, may want a different frame later)
+- Lower-quality/recompressed copy where a higher-quality original exists elsewhere (e.g., WhatsApp copy + full-res Camera original) — keep original live, archive the degraded copy
+
+**Always retain both, never flag as duplicate:**
+- Same photo edited two different ways (e.g., B&W + color conversion) — perceptual/AI passes will likely cluster these; that's correct, they should surface for review, but the rule is: if both show *deliberate* edit differences (not just recompression artifacts), keep both, tag as a related pair
+- RAW + processed JPEG pairs — match by filename-stem, treat as paired files, never as duplicates despite identical timestamps
+
+### Safety rule — nothing auto-deletes, ever
+
+Every match — even 100% checksum-certain — results in a **move to quarantine**, never direct deletion. Checksum-certainty only changes which quarantine subfolder it lands in and how light the review can be.
+
+**Quarantine structure:**
+```
+00_Staging/Dedup-Quarantine/
+├── 01_Exact-Duplicates/        (checksum-confirmed — fast batch review)
+├── 02_Metadata-Matches/         (same origin, different bytes)
+├── 03_Perceptual-Near-Dupes/    (visually similar — needs real human review)
+├── 04_AI-Similarity-Clusters/   (burst/scene clusters — needs real human review)
+└── 05_Pure-Cache-Junk/          (thumbnails/cache — safe to clear fastest)
+```
+
+**Hold period before permanent deletion: 30 days for Tier 1 (exact matches), 60 days for Tiers 2-4.** Rationale: Tier 1 is essentially zero-risk; Tiers 2-4 involve real judgment calls, and the realistic failure mode is rushed batch-review regret, not algorithm error — 60 days gives room to recover from your own review mistakes, not just the tool's.
+
+Log every quarantine action (source path, destination, match type, confidence) to a file as it happens — this is the audit trail and undo mechanism.
+
+### Tools — final decision
+
+- **Gemini 2** (MacPaw, $4.95/mo) — photo review pass. CONFIRMED local-only processing, no cloud upload required for matching. Use for the one-time heavy lift given review-UI speed; subscribe, do the big pass, cancel before renewal if not needed ongoing.
+  - **CRITICAL SETTING: manual review mode only. NEVER use "Smart Clean" auto-apply.** Results go to Trash (recoverable), not permanent delete.
+  - Needs Full Disk Access / Files-and-Folders permission for external SSD — check System Settings → Privacy & Security if it can't see the drive.
+- **rmlint / fdupes** (free) — general file dedup (Documents, Music, Code, non-photo). Checksum-based, generates scripts rather than auto-deleting — fits the safety rule natively.
+- **czkawka/Krokiet** (free) — backup option for perceptual-similarity pass if needed outside Gemini 2, or for ongoing ad-hoc use post-cleanup.
+- Compute runs from **Mac mini (M4)**, never the NAS directly — NAS CPU (Realtek RTD1296) is too weak; NAS is storage, not compute, for this project.
+
+### Burst photos / WhatsApp / screenshots — specific handling
+
+- **Camera bursts:** checksum-differ, but cluster under perceptual/AI similarity. Never auto-pick "the best" — surface whole cluster for a quick human glance, archive the rest (don't delete).
+- **WhatsApp re-compression:** strips EXIF, checksum/metadata both miss it — only perceptual hash catches it. Rule: if a high-res original with EXIF exists elsewhere, the WhatsApp copy is always the one quarantined, never the original (prefer-larger-file-size / prefer-has-EXIF as tiebreakers in tooling).
+- **Screenshots vs. originals:** filter screenshots OUT before running photo-dedup at all (filename pattern or device-resolution dimension match) — handle as a separate, lower-stakes cleanup pass per Stage 2's screenshot policy, not mixed into the main photo comparison pool.
+
+### Realistic time estimate (Mac mini M4, files staged on SSD, not over network)
+
+| Pass | Estimate (~80-100k photos) |
+|---|---|
+| Checksum (full hash) | 2-4 hrs |
+| Metadata matching | 1-2 hrs |
+| Perceptual hashing | 4-8 hrs (main cost center) |
+| AI similarity (scoped to clusters only) | 2-6 hrs, separate session |
+
+**Total: one overnight run (8-12 hrs) for checksum+metadata+perceptual combined.** AI similarity, if used, is a second separate overnight run scoped only to flagged clusters. **Avoid:** full-library pairwise AI similarity (scales ~quadratically, risks multi-day runtime) and running directly against the NAS over network instead of SSD-staged local files.
+
+### Checkpoint / resume design (not yet built — TODO)
+
+- Every file's checksum/metadata/pHash result written to a **persistent SQLite database** immediately on completion, not batched at the end
+- Before processing any file, check if already in the DB — skip if yes. This alone makes the pipeline resumable from any interruption (crash, power loss, Ctrl-C) without redoing completed work
+- Separate log file for start/stop times and per-file errors (corrupted file, permission issue) — distinguishes "crashed" from "why it crashed"
+- Process in deterministic order (alphabetical path or mtime) — makes "how much is left" predictable, avoids random/parallel ordering confusion
+
+### Important dependency
+
+**Do not run the dedup pass until the full consolidation checklist (below) is complete, including the iPhone.** Running Gemini 2 against a partial pool (e.g., missing the iPhone's 512GB) risks drawing wrong conclusions about what's "safe to delete" and would likely require a second full pass once missing sources are added — costing more total time than waiting.
 
 ### Known complications discovered during inventory
 - Multiple PRIOR, UNTRUSTED organization/dedup attempts found — explicitly decided to discard/ignore all of them, treat their outputs as raw unsorted material:
